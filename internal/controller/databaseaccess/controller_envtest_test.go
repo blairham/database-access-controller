@@ -152,6 +152,18 @@ func TestCRDDefaultsEngineToPostgres(t *testing.T) {
 	if got.Spec.RevokeOnDelete {
 		t.Error("spec.revokeOnDelete = true, want the default false")
 	}
+	if got.Spec.CreateSchema {
+		t.Error("spec.createSchema = true, want the default false")
+	}
+}
+
+// createSchema must survive the API server: a CRD that pruned it would leave
+// every opted-in role to have CREATE revoked (#80).
+func TestCRDKeepsCreateSchema(t *testing.T) {
+	da := newAccess(t, "create-schema", func(da *dbv1alpha1.DatabaseAccess) { da.Spec.CreateSchema = true })
+	if got := get(t, da.Name); !got.Spec.CreateSchema {
+		t.Error("spec.createSchema = false after create, want true: the CRD pruned or defaulted it")
+	}
 }
 
 // The engine enum must be enforced by the API server.

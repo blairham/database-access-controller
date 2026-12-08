@@ -86,11 +86,28 @@ do on a role the admin cannot assume.
 lets a role create schemas, and through them objects that shadow names via
 `search_path`, in a database other services share, so it is granted only with
 `createSchema` and revoked otherwise (#72). `ownerOf` does not imply it: the
-controller creates an owned schema itself, as the admin. A migrator needs it
-only if it runs `CREATE SCHEMA`; `IF NOT EXISTS` does not help, because the
-privilege is checked before existence. Until #72 every role was granted it,
-so the first reconcile after upgrading plans `REVOKE CREATE` for each role
-without `createSchema`.
+controller creates an owned schema itself, as the admin. A migrator needs it to
+run `CREATE SCHEMA` (`IF NOT EXISTS` does not help, because the privilege is
+checked before existence), `ALTER SCHEMA ... RENAME`, or `CREATE PUBLICATION`.
+Until #72 every role was granted it, so the first reconcile after upgrading
+plans `REVOKE CREATE` for each role without `createSchema`. The revoke has
+three edges:
+
+- **A `REVOKE` removes only its issuer's own grant.** PostgreSQL accepts a
+  `REVOKE` of a grant another role made without an error or a warning and
+  removes nothing, and not even a superuser can revoke for another grantor
+  (`GRANTED BY` must name the current user). So the statement re-reads the ACL
+  after it runs and fails, naming the grantor and the `REVOKE` to run as it,
+  when `CREATE` survived (#74).
+- **It is best-effort.** It runs before the schema grants, and a failure there,
+  including the case above, must not stop them; it becomes a status warning and
+  stays pending (#78).
+- **The database owner keeps its own.** The owner's `CREATE` is an explicit
+  ACL entry like any grant; revoking it from a `DatabaseAccess` whose role owns
+  the database would stop the owner creating schemas in its own database (#76).
+
+It reads explicit ACL entries only, like every diff here, so `CREATE` a role
+holds through membership in another role is neither seen nor revoked.
 
 **`ownerOf` grants the admin membership in the role first.** `CREATE SCHEMA ...
 AUTHORIZATION` and `ALTER ... OWNER TO` need `SET` on the role, and granting on
@@ -149,6 +166,11 @@ next reconcile, up to the one-hour drift interval. The controller raises an
 overlap-aware revoke would still miss two endpoints that reach one server (a
 cluster and an instance endpoint), and a guarantee that holds only sometimes is
 worse than a warning. The same role on different databases is unaffected.
+
+Two such resources that disagree on `createSchema` conflict on every reconcile,
+not only on delete: one grants `CREATE` on the database and the other revokes
+it, so neither converges. The same `OverlappingAccess` warning covers that case
+(#75).
 
 ## Testing
 

@@ -79,6 +79,17 @@ func (p pgxConn) DatabasePrivileges(ctx context.Context, database, grantee strin
 	return p.prod().DatabasePrivileges(ctx, database, grantee)
 }
 
+func (p pgxConn) DatabasePrivilegeGrantors(
+	ctx context.Context,
+	database, grantee, privilege string,
+) ([]string, error) {
+	return p.prod().DatabasePrivilegeGrantors(ctx, database, grantee, privilege)
+}
+
+func (p pgxConn) DatabaseOwner(ctx context.Context, database string) (string, error) {
+	return p.prod().DatabaseOwner(ctx, database)
+}
+
 func (p pgxConn) SchemaPrivileges(ctx context.Context, schema, grantee string) ([]string, error) {
 	return p.prod().SchemaPrivileges(ctx, schema, grantee)
 }

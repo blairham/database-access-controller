@@ -18,17 +18,31 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
 
 - `CREATE` on the database is no longer granted to every role, which let a
   read-only or DML-only service create schemas in a shared database. It is
-  granted only with the new `spec.createSchema: true`, and revoked from a role
-  that holds it without that. **Upgrading revokes it from every existing role
-  that does not set the field**, including `ownerOf` roles: before rolling
-  out, list who holds it (`SELECT rolname FROM pg_roles WHERE
-  has_database_privilege(rolname, '<db>', 'CREATE') AND NOT rolsuper`), and set
-  `createSchema: true` on any whose migrations run `CREATE SCHEMA`, even
-  `IF NOT EXISTS`, or its next migration fails. `mode: Observe` shows the
-  `REVOKE` before it runs. (#72)
+  granted only with the new `spec.createSchema: true`, and a `CREATE` granted
+  directly to a role without it is revoked (the database owner keeps its own).
+  **Upgrading revokes it from every existing role that does not set the
+  field**, including `ownerOf` roles. Before rolling out, set
+  `createSchema: true` on every role whose migrations run `CREATE SCHEMA`
+  (even `IF NOT EXISTS`), `ALTER SCHEMA ... RENAME` or `CREATE PUBLICATION`, or
+  its next migration fails. List who the upgrade will revoke from, and who
+  granted it:
 
-- Built with Go 1.26.9 and golang.org/x/net v0.60.0, which fix
-  GO-2026-6603 to GO-2026-6617 in HTTP/2 and TLS. (#41)
+  ```sql
+  SELECT r.rolname AS role, pg_get_userbyid(a.grantor) AS granted_by
+    FROM pg_database d, aclexplode(d.datacl) a
+    JOIN pg_roles r ON r.oid = a.grantee
+   WHERE d.datname = '<db>' AND a.privilege_type = 'CREATE'
+     AND a.grantee <> d.datdba AND NOT r.rolsuper
+   ORDER BY 1;
+  ```
+
+  The controller can revoke only a grant its admin role made (or the owner
+  made, when the admin acts as the owner). For any other `granted_by`, the
+  apply records a warning naming that grantor and the statement to run as it.
+  `CREATE` held through membership in another role is not revoked and is not
+  in this list. `mode: Observe` shows each `REVOKE` before it runs. Two
+  resources for one role and database that disagree on `createSchema` now
+  raise an `OverlappingAccess` warning. (#72, #74, #75, #76, #77, #78, #79)
 
 ### Changed
 

@@ -15,8 +15,9 @@ import (
 )
 
 // ReasonOverlappingAccess is the Warning event raised when another resource
-// declares the same role on the same database and either side revokes on
-// delete (#31).
+// declares the same role on the same database and one would undo the other's
+// grants: either side revokes on delete (#31), or they disagree on
+// createSchema (#75).
 const ReasonOverlappingAccess = "OverlappingAccess"
 
 // accessKey is what makes two resources act on the same grants: the role is
@@ -38,11 +39,12 @@ func keyOf(da *dbv1alpha1.DatabaseAccess) accessKey {
 	}
 }
 
-// overlaps returns the warning for each live resource in others that shares
-// da's role and database where a revokeOnDelete on either side would withdraw
-// grants the other still declares. Revocation does not know about other
-// resources, so this is a warning, not a guard; and two endpoints that reach
-// one server (a cluster and an instance endpoint) are not recognized as one.
+// overlaps returns a warning for each live resource in others that shares
+// da's role and database and would undo grants da declares: on delete, when
+// either side revokes on delete, and on every reconcile, when the two disagree
+// on createSchema (#75). Neither is guarded: the controller does not know about
+// other resources when it revokes, and two endpoints that reach one server (a
+// cluster and an instance endpoint) are not recognized as one.
 func overlaps(da *dbv1alpha1.DatabaseAccess, others []dbv1alpha1.DatabaseAccess) []string {
 	key := keyOf(da)
 	var out []string
@@ -51,23 +53,31 @@ func overlaps(da *dbv1alpha1.DatabaseAccess, others []dbv1alpha1.DatabaseAccess)
 		if o.UID == da.UID || !o.DeletionTimestamp.IsZero() || keyOf(o) != key {
 			continue
 		}
-		if !da.Spec.RevokeOnDelete && !o.Spec.RevokeOnDelete {
-			continue
+		other := o.Namespace + "/" + o.Name
+		if da.Spec.RevokeOnDelete || o.Spec.RevokeOnDelete {
+			var who string
+			switch {
+			case da.Spec.RevokeOnDelete && o.Spec.RevokeOnDelete:
+				who = "deleting either revokes"
+			case da.Spec.RevokeOnDelete:
+				who = "deleting this resource (revokeOnDelete) revokes"
+			default:
+				who = "deleting " + other + " (revokeOnDelete) revokes"
+			}
+			out = append(out, fmt.Sprintf(
+				"role %q on database %q is also declared by %s; %s the database grants, and any shared schema's, "+
+					"that the other still declares until its next reconcile. Use one DatabaseAccess per role per database",
+				key.role, key.database, other, who,
+			))
 		}
-		var who string
-		switch {
-		case da.Spec.RevokeOnDelete && o.Spec.RevokeOnDelete:
-			who = "deleting either revokes"
-		case da.Spec.RevokeOnDelete:
-			who = "deleting this resource (revokeOnDelete) revokes"
-		default:
-			who = "deleting " + o.Namespace + "/" + o.Name + " (revokeOnDelete) revokes"
+		if da.Spec.CreateSchema != o.Spec.CreateSchema {
+			out = append(out, fmt.Sprintf(
+				"role %q on database %q is also declared by %s with createSchema=%t, and this resource has "+
+					"createSchema=%t: the two grant and revoke CREATE on the database in turn on every reconcile. "+
+					"Use one DatabaseAccess per role per database",
+				key.role, key.database, other, o.Spec.CreateSchema, da.Spec.CreateSchema,
+			))
 		}
-		out = append(out, fmt.Sprintf(
-			"role %q on database %q is also declared by %s/%s; %s the database grants, and any shared schema's, "+
-				"that the other still declares until its next reconcile. Use one DatabaseAccess per role per database",
-			key.role, key.database, o.Namespace, o.Name, who,
-		))
 	}
 	return out
 }

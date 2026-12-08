@@ -67,6 +67,15 @@ type Inspector interface {
 	// on the database.
 	DatabasePrivileges(ctx context.Context, database, grantee string) ([]string, error)
 
+	// DatabasePrivilegeGrantors returns the roles that granted privilege on
+	// the database to grantee. A REVOKE removes only the revoker's own grant,
+	// so this says whether one can take effect.
+	DatabasePrivilegeGrantors(ctx context.Context, database, grantee, privilege string) ([]string, error)
+
+	// DatabaseOwner returns the role that owns the database, or "" if there is
+	// no such database.
+	DatabaseOwner(ctx context.Context, database string) (string, error)
+
 	// SchemaPrivileges returns the privileges explicitly granted to grantee on
 	// the schema.
 	SchemaPrivileges(ctx context.Context, schema, grantee string) ([]string, error)
@@ -178,6 +187,16 @@ SELECT DISTINCT a.privilege_type
  WHERE d.datname = $1
    AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2)
  ORDER BY 1`
+
+	QueryDatabasePrivilegeGrantors = `
+SELECT DISTINCT pg_get_userbyid(a.grantor)
+  FROM pg_database d, aclexplode(d.datacl) a
+ WHERE d.datname = $1
+   AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = $2)
+   AND a.privilege_type = $3
+ ORDER BY 1`
+
+	QueryDatabaseOwner = `SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = $1`
 
 	QuerySchemaPrivileges = `
 SELECT DISTINCT a.privilege_type

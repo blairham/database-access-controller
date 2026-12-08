@@ -75,10 +75,12 @@ spec:
               createSchema:
                 default: false
                 description: |-
-                  CreateSchema grants CREATE on the database, so the role can create
-                  schemas in it. Only a migrator that runs CREATE SCHEMA, including a no-op
-                  CREATE SCHEMA IF NOT EXISTS, needs it: an ownerOf schema is created by
-                  the controller. Left false, the controller revokes CREATE from the role.
+                  CreateSchema grants CREATE on the database. A migrator needs it to run
+                  CREATE SCHEMA (even a no-op IF NOT EXISTS), ALTER SCHEMA ... RENAME, or
+                  CREATE PUBLICATION; an ownerOf schema does not, since the controller
+                  creates it. Left false, the controller revokes a CREATE granted directly
+                  to the role. CREATE the role holds through membership in another role is
+                  not touched.
                 type: boolean
               engine:
                 default: postgres
