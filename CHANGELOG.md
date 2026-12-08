@@ -23,9 +23,9 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
   **Upgrading revokes it from every existing role that does not set the
   field**, including `ownerOf` roles. Before rolling out, set
   `createSchema: true` on every role whose migrations run `CREATE SCHEMA`
-  (even `IF NOT EXISTS`), `ALTER SCHEMA ... RENAME` or `CREATE PUBLICATION`, or
-  its next migration fails. List who the upgrade will revoke from, and who
-  granted it:
+  (even `IF NOT EXISTS`), `ALTER SCHEMA ... RENAME`, `ALTER SCHEMA ... OWNER TO`
+  (the new owner needs it) or `CREATE PUBLICATION`, or its next migration
+  fails. List every role holding a direct `CREATE`, and who granted it:
 
   ```sql
   SELECT r.rolname AS role, pg_get_userbyid(a.grantor) AS granted_by
@@ -36,13 +36,19 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
    ORDER BY 1;
   ```
 
-  The controller can revoke only a grant its admin role made (or the owner
-  made, when the admin acts as the owner). For any other `granted_by`, the
-  apply records a warning naming that grantor and the statement to run as it.
-  `CREATE` held through membership in another role is not revoked and is not
-  in this list. `mode: Observe` shows each `REVOKE` before it runs. Two
-  resources for one role and database that disagree on `createSchema` now
-  raise an `OverlappingAccess` warning. (#72, #74, #75, #76, #77, #78, #79)
+  The list is a superset of what the upgrade revokes: it includes roles that
+  will set `createSchema: true` and roles no DatabaseAccess manages, so match
+  it against your DatabaseAccess objects. The controller can revoke only a
+  grant its admin role made (or the owner made, when the admin acts as the
+  owner). For any other `granted_by`, the apply records a warning naming that
+  grantor and the statement to run as it. `CREATE` held through membership in
+  another role is not revoked and is not in this list. `mode: Observe` and
+  `dbctl plan` show each `REVOKE` before it runs, and name any grantor whose
+  grant it will not remove. Two Enforce resources for one role and database
+  that disagree on `createSchema` now raise an `OverlappingAccess` warning.
+  (#72, #74, #75, #76, #77, #78, #79, #85, #86)
+- Built with Go 1.27.4 and golang.org/x/net v0.60.0, which fix GO-2026-6603
+  to GO-2026-6617 in HTTP/2 and TLS. (#41, #58, #62)
 
 ### Changed
 
@@ -54,6 +60,11 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
 
 ### Fixed
 
+- An `OverlappingAccess` warning no longer hides another: each kind of overlap
+  is its own event with the other resource as the related object. Before, the
+  events API folded a second warning for the same resource into the first and
+  dropped its text. A resource in `mode: Observe` no longer counts as
+  overlapping, since it changes nothing. (#84, #85)
 - The GitHub release is created without naming a commit, so a release whose
   range touches `.github/workflows` no longer fails with a 403. (#39)
 

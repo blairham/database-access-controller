@@ -174,11 +174,12 @@ type DatabaseAccessSpec struct {
 	GrantRdsIam bool `json:"grantRdsIam,omitempty"`
 
 	// CreateSchema grants CREATE on the database. A migrator needs it to run
-	// CREATE SCHEMA (even a no-op IF NOT EXISTS), ALTER SCHEMA ... RENAME, or
-	// CREATE PUBLICATION; an ownerOf schema does not, since the controller
-	// creates it. Left false, the controller revokes a CREATE granted directly
-	// to the role. CREATE the role holds through membership in another role is
-	// not touched.
+	// CREATE SCHEMA (even a no-op IF NOT EXISTS), ALTER SCHEMA ... RENAME,
+	// ALTER SCHEMA ... OWNER TO (the new owner needs it), or CREATE
+	// PUBLICATION; an ownerOf schema does not, since the controller creates
+	// it. Left false, the controller revokes a CREATE granted directly to the
+	// role, unless the role owns the database. CREATE the role holds through
+	// membership in another role is not touched.
 	// +kubebuilder:default=false
 	// +optional
 	CreateSchema bool `json:"createSchema,omitempty"`
