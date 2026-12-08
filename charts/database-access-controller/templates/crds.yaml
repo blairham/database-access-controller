@@ -72,6 +72,14 @@ spec:
             description: DatabaseAccessSpec declares the desired database state for
               one service.
             properties:
+              createSchema:
+                default: false
+                description: |-
+                  CreateSchema grants CREATE on the database, so the role can create
+                  schemas in it. Only a migrator that runs CREATE SCHEMA, including a no-op
+                  CREATE SCHEMA IF NOT EXISTS, needs it: an ownerOf schema is created by
+                  the controller. Left false, the controller revokes CREATE from the role.
+                type: boolean
               engine:
                 default: postgres
                 description: Engine is the database engine to provision against.

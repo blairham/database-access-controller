@@ -15,6 +15,9 @@ spec:
     sslMode: verify-full
   role: ingest_app
   grantRdsIam: true
+  # Set only if the migrator runs CREATE SCHEMA (even IF NOT EXISTS): the
+  # controller creates the ownerOf schema itself.
+  # createSchema: true
   grants:
     - schema: ingest
       privileges:

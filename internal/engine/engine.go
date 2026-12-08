@@ -37,6 +37,10 @@ type Access struct {
 	// PostgreSQL).
 	IAMAuth bool
 
+	// CreateSchema grants CREATE on the database, letting the principal create
+	// schemas. Without it the privilege is revoked.
+	CreateSchema bool
+
 	// Namespaces are the schemas the principal needs privileges in.
 	Namespaces []Namespace
 }

@@ -866,9 +866,10 @@ func TestOneRoleAcrossDatabasesRevokesIndependently(t *testing.T) {
 		}
 		conns[db] = c
 		accesses[db] = engine.Access{
-			Database:   db,
-			Principal:  role,
-			Namespaces: []engine.Namespace{{Name: "public", Privileges: []string{"SELECT", "INSERT"}}},
+			Database:     db,
+			Principal:    role,
+			CreateSchema: true,
+			Namespaces:   []engine.Namespace{{Name: "public", Privileges: []string{"SELECT", "INSERT"}}},
 		}
 		p, err := New(c, c, nil).BuildPlan(ctx, accesses[db])
 		if err != nil {
@@ -916,5 +917,82 @@ func TestOneRoleAcrossDatabasesRevokesIndependently(t *testing.T) {
 	}
 	if !exists {
 		t.Errorf("role %s was dropped by one database's revoke", role)
+	}
+}
+
+// Database-wide CREATE follows createSchema in both directions (#72). The
+// DML-only role starts out holding CREATE, as every role did under the
+// controller's old unconditional grant, and the plan must take it away.
+func TestDatabaseCreateFollowsCreateSchemaOnTheServer(t *testing.T) {
+	ctx := context.Background()
+	c := connect(t)
+	seed(t, c, "itest_dbcreate", "itest_dbcreate_app")
+	const dmlRole, ownerRole, ownedSchema = "itest_dbcreate_dml", "itest_dbcreate_owner", "itest_dbcreate_owned"
+	db := c.c.Config().Database
+	cleanup := func() {
+		_ = c.Exec(context.Background(), `DROP SCHEMA IF EXISTS itest_dbcreate CASCADE`)
+		_ = c.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+ownedSchema+` CASCADE`)
+		for _, r := range []string{dmlRole, ownerRole, "itest_dbcreate_app"} {
+			dropRole(t, c, r)
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	for _, stmt := range []string{
+		`CREATE ROLE ` + dmlRole + ` WITH LOGIN`,
+		fmt.Sprintf(`GRANT CONNECT, CREATE ON DATABASE %s TO %s`, QuoteIdent(db), dmlRole),
+	} {
+		if err := c.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	hasCreate := func(role string) bool {
+		t.Helper()
+		var has bool
+		if err := c.c.QueryRow(ctx, `SELECT has_database_privilege($1, current_database(), 'CREATE')`, role).
+			Scan(&has); err != nil {
+			t.Fatalf("reading CREATE of %s: %v", role, err)
+		}
+		return has
+	}
+	if !hasCreate(dmlRole) {
+		t.Fatalf("%s lacks CREATE before the plan; the test would prove nothing", dmlRole)
+	}
+
+	e := New(c, c, nil)
+	for _, tc := range []struct {
+		access engine.Access
+		want   bool
+	}{
+		{engine.Access{
+			Database: db, Principal: dmlRole,
+			Namespaces: []engine.Namespace{{Name: "itest_dbcreate", Privileges: []string{"SELECT", "INSERT"}}},
+		}, false},
+		{engine.Access{
+			Database: db, Principal: ownerRole, CreateSchema: true,
+			Namespaces: []engine.Namespace{{Name: ownedSchema, Privileges: []string{"USAGE", "CREATE"}, Owner: true}},
+		}, true},
+	} {
+		p, err := e.BuildPlan(ctx, tc.access)
+		if err != nil {
+			t.Fatalf("%s: BuildPlan: %v", tc.access.Principal, err)
+		}
+		if _, err := p.Apply(ctx); err != nil {
+			t.Fatalf("%s: applying: %v\n\nplan:\n%s", tc.access.Principal, err, p.Describe())
+		}
+		if got := hasCreate(tc.access.Principal); got != tc.want {
+			t.Errorf("%s: CREATE on the database = %t, want %t\n\nplan:\n%s",
+				tc.access.Principal, got, tc.want, p.Describe())
+		}
+		again, err := e.BuildPlan(ctx, tc.access)
+		if err != nil {
+			t.Fatalf("%s: second BuildPlan: %v", tc.access.Principal, err)
+		}
+		if again.Len() != 0 {
+			t.Errorf("%s: second plan has %d statement(s), want 0:\n%s",
+				tc.access.Principal, again.Len(), again.Describe())
+		}
 	}
 }

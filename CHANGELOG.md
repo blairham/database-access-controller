@@ -16,6 +16,17 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
 
 ### Security
 
+- `CREATE` on the database is no longer granted to every role, which let a
+  read-only or DML-only service create schemas in a shared database. It is
+  granted only with the new `spec.createSchema: true`, and revoked from a role
+  that holds it without that. **Upgrading revokes it from every existing role
+  that does not set the field**, including `ownerOf` roles: before rolling
+  out, list who holds it (`SELECT rolname FROM pg_roles WHERE
+  has_database_privilege(rolname, '<db>', 'CREATE') AND NOT rolsuper`), and set
+  `createSchema: true` on any whose migrations run `CREATE SCHEMA`, even
+  `IF NOT EXISTS`, or its next migration fails. `mode: Observe` shows the
+  `REVOKE` before it runs. (#72)
+
 - Built with Go 1.26.9 and golang.org/x/net v0.60.0, which fix
   GO-2026-6603 to GO-2026-6617 in HTTP/2 and TLS. (#41)
 
