@@ -35,6 +35,10 @@ type Statement struct {
 	Ignore []string
 
 	exec Execer
+
+	// verify, when set, runs after the statement succeeds and reports a
+	// statement PostgreSQL accepted without doing what it was for.
+	verify func(context.Context) error
 }
 
 // Describe returns the SQL text.
@@ -72,5 +76,11 @@ func (s *Statement) Apply(ctx context.Context) error {
 		// A plan built for inspection only.
 		return nil
 	}
-	return s.exec.Exec(ctx, s.SQL, s.Args...)
+	if err := s.exec.Exec(ctx, s.SQL, s.Args...); err != nil {
+		return err
+	}
+	if s.verify != nil {
+		return s.verify(ctx)
+	}
+	return nil
 }

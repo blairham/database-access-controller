@@ -179,6 +179,26 @@ func (c *Conn) DatabasePrivileges(ctx context.Context, database, grantee string)
 		QueryDatabasePrivileges, database, grantee)
 }
 
+// DatabasePrivilegeGrantors returns who granted privilege on the database to
+// grantee.
+func (c *Conn) DatabasePrivilegeGrantors(ctx context.Context, database, grantee, privilege string) ([]string, error) {
+	return c.strings(ctx, fmt.Sprintf("grantors of %s on database %q to %q", privilege, database, grantee),
+		QueryDatabasePrivilegeGrantors, database, grantee, privilege)
+}
+
+// DatabaseOwner returns the database's owner, or "" if it does not exist.
+func (c *Conn) DatabaseOwner(ctx context.Context, database string) (string, error) {
+	var owner string
+	err := c.conn.QueryRow(ctx, QueryDatabaseOwner, database).Scan(&owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("querying the owner of database %q: %w", database, err)
+	}
+	return owner, nil
+}
+
 // SchemaPrivileges returns grantee's explicit privileges on the schema.
 func (c *Conn) SchemaPrivileges(ctx context.Context, schema, grantee string) ([]string, error) {
 	return c.strings(ctx, fmt.Sprintf("privileges of %q on schema %q", grantee, schema),

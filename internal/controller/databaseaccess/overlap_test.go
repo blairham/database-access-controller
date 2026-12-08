@@ -109,3 +109,35 @@ func TestOverlapsWarnsOnlyWhenARevokeWouldReachTheOther(t *testing.T) {
 		})
 	}
 }
+
+// Two resources that disagree on createSchema grant and revoke CREATE in turn,
+// with or without revokeOnDelete (#75).
+func TestOverlapsWarnsWhenCreateSchemaDisagrees(t *testing.T) {
+	const ep = "db.example.com"
+	withCreate := func(name string, create bool) dbv1alpha1.DatabaseAccess {
+		da := overlapAccess(name, ep, "appdb", "svc", false)
+		da.Spec.CreateSchema = create
+		return da
+	}
+	for _, tc := range []struct {
+		name        string
+		self, other bool
+		want        bool
+	}{
+		{"self opts in, other does not", true, false, true},
+		{"other opts in, self does not", false, true, true},
+		{"both opt in", true, true, false},
+		{"neither opts in", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			self := withCreate("s", tc.self)
+			got := overlaps(&self, []dbv1alpha1.DatabaseAccess{withCreate("o", tc.other)})
+			if (len(got) > 0) != tc.want {
+				t.Fatalf("overlaps = %q, want a warning: %t", got, tc.want)
+			}
+			if tc.want && (!strings.Contains(got[0], "team/o") || !strings.Contains(got[0], "createSchema")) {
+				t.Errorf("warning %q does not name team/o and createSchema", got[0])
+			}
+		})
+	}
+}

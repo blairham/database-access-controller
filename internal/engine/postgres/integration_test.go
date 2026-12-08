@@ -920,79 +920,175 @@ func TestOneRoleAcrossDatabasesRevokesIndependently(t *testing.T) {
 	}
 }
 
-// Database-wide CREATE follows createSchema in both directions (#72). The
-// DML-only role starts out holding CREATE, as every role did under the
-// controller's old unconditional grant, and the plan must take it away.
-func TestDatabaseCreateFollowsCreateSchemaOnTheServer(t *testing.T) {
+// Database-wide CREATE follows createSchema, applied as the non-superuser
+// provisioner production runs as (#72, #81). A superuser's REVOKE acts as the
+// database owner, so it would hide the grantor mismatch in #74.
+func TestDatabaseCreateFollowsCreateSchemaAsTheProvisioner(t *testing.T) {
 	ctx := context.Background()
-	c := connect(t)
-	const dmlRole, ownerRole, ownedSchema = "itest_dbcreate_dml", "itest_dbcreate_owner", "itest_dbcreate_owned"
-	db := c.c.Config().Database
+	su := connect(t)
+	const (
+		dml, owner, noConnect, foreign = "itest_dbc_dml", "itest_dbc_owner", "itest_dbc_noconn", "itest_dbc_foreign"
+		terraform, ownedSchema         = "itest_dbc_tf", "itest_dbc_owned"
+	)
+	db := QuoteIdent(su.c.Config().Database)
+	connectAsProvisioner(t, su) // the grantor dropProvisionedRole revokes by must exist
 	cleanup := func() {
-		_ = c.Exec(context.Background(), `DROP SCHEMA IF EXISTS itest_dbcreate CASCADE`)
-		_ = c.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+ownedSchema+` CASCADE`)
-		for _, r := range []string{dmlRole, ownerRole, "itest_dbcreate_app"} {
-			dropRole(t, c, r)
+		_ = su.Exec(context.Background(), `DROP SCHEMA IF EXISTS `+ownedSchema+` CASCADE`)
+		// terraform's grant to foreign blocks dropping either role; CASCADE
+		// on its grant option takes both.
+		_ = su.Exec(context.Background(), fmt.Sprintf(
+			`REVOKE GRANT OPTION FOR CREATE ON DATABASE %s FROM %s CASCADE`, db, terraform,
+		))
+		for _, r := range []string{dml, owner, noConnect, foreign} {
+			dropProvisionedRole(t, su, r)
 		}
+		dropRole(t, su, terraform)
 	}
 	cleanup()
 	t.Cleanup(cleanup)
-	seed(t, c, "itest_dbcreate", "itest_dbcreate_app")
 
-	for _, stmt := range []string{
-		`CREATE ROLE ` + dmlRole + ` WITH LOGIN`,
-		fmt.Sprintf(`GRANT CONNECT, CREATE ON DATABASE %s TO %s`, QuoteIdent(db), dmlRole),
-	} {
-		if err := c.Exec(ctx, stmt); err != nil {
-			t.Fatalf("%s: %v", stmt, err)
+	prov := connectAsProvisioner(t, su)
+	e := New(prov, prov, nil)
+	apply := func(a engine.Access) []string {
+		t.Helper()
+		p, err := e.BuildPlan(ctx, a)
+		if err != nil {
+			t.Fatalf("%s: BuildPlan: %v", a.Principal, err)
 		}
+		res, err := p.Apply(ctx)
+		if err != nil {
+			t.Fatalf("%s: applying: %v\n\nplan:\n%s", a.Principal, err, p.Describe())
+		}
+		return res.Warnings
 	}
-
+	pending := func(a engine.Access) string {
+		t.Helper()
+		p, err := e.BuildPlan(ctx, a)
+		if err != nil {
+			t.Fatalf("%s: re-plan: %v", a.Principal, err)
+		}
+		return p.Describe()
+	}
 	hasCreate := func(role string) bool {
 		t.Helper()
 		var has bool
-		if err := c.c.QueryRow(ctx, `SELECT has_database_privilege($1, current_database(), 'CREATE')`, role).
+		if err := su.c.QueryRow(ctx, `SELECT has_database_privilege($1, current_database(), 'CREATE')`, role).
 			Scan(&has); err != nil {
 			t.Fatalf("reading CREATE of %s: %v", role, err)
 		}
 		return has
 	}
-	if !hasCreate(dmlRole) {
-		t.Fatalf("%s lacks CREATE before the plan; the test would prove nothing", dmlRole)
+
+	// The upgrade: a role the old controller granted CREATE loses it once
+	// createSchema is unset, ownerOf or not, and the plan then converges.
+	for _, a := range []engine.Access{
+		{Database: su.c.Config().Database, Principal: dml},
+		{Database: su.c.Config().Database, Principal: owner, Namespaces: []engine.Namespace{
+			{Name: ownedSchema, Privileges: []string{"USAGE", "CREATE"}, Owner: true},
+		}},
+	} {
+		a.CreateSchema = true
+		apply(a)
+		if !hasCreate(a.Principal) {
+			t.Fatalf("%s lacks CREATE with createSchema set; the revoke below would prove nothing", a.Principal)
+		}
+		a.CreateSchema = false
+		if w := apply(a); len(w) > 0 {
+			t.Errorf("%s: warnings revoking CREATE: %v", a.Principal, w)
+		}
+		if hasCreate(a.Principal) {
+			t.Errorf("%s still holds CREATE with createSchema unset", a.Principal)
+		}
+		if left := pending(a); left != "" {
+			t.Errorf("%s: plan does not converge after the revoke:\n%s", a.Principal, left)
+		}
 	}
 
-	e := New(c, c, nil)
-	for _, tc := range []struct {
-		access engine.Access
-		want   bool
-	}{
-		{engine.Access{
-			Database: db, Principal: dmlRole,
-			Namespaces: []engine.Namespace{{Name: "itest_dbcreate", Privileges: []string{"SELECT", "INSERT"}}},
-		}, false},
-		{engine.Access{
-			Database: db, Principal: ownerRole, CreateSchema: true,
-			Namespaces: []engine.Namespace{{Name: ownedSchema, Privileges: []string{"USAGE", "CREATE"}, Owner: true}},
-		}, true},
+	// CREATE without CONNECT: one plan both grants CONNECT and revokes CREATE.
+	for _, stmt := range []string{
+		`CREATE ROLE ` + noConnect + ` LOGIN`,
+		fmt.Sprintf(`GRANT CREATE ON DATABASE %s TO %s`, db, noConnect),
 	} {
-		p, err := e.BuildPlan(ctx, tc.access)
-		if err != nil {
-			t.Fatalf("%s: BuildPlan: %v", tc.access.Principal, err)
+		if err := prov.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
 		}
-		if _, err := p.Apply(ctx); err != nil {
-			t.Fatalf("%s: applying: %v\n\nplan:\n%s", tc.access.Principal, err, p.Describe())
+	}
+	a := engine.Access{Database: su.c.Config().Database, Principal: noConnect}
+	apply(a)
+	if got, err := prov.DatabasePrivileges(ctx, a.Database, noConnect); err != nil || strings.Join(got, ",") != "CONNECT" {
+		t.Errorf("%s holds %v (err %v), want exactly CONNECT", noConnect, got, err)
+	}
+	if left := pending(a); left != "" {
+		t.Errorf("%s: plan does not converge:\n%s", noConnect, left)
+	}
+
+	// Another grantor's CREATE survives the provisioner's REVOKE (#74): the
+	// apply must say so, and the plan must keep showing it.
+	for _, stmt := range []string{
+		`CREATE ROLE ` + terraform,
+		fmt.Sprintf(`GRANT CREATE ON DATABASE %s TO %s WITH GRANT OPTION`, db, terraform),
+	} {
+		if err := su.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
 		}
-		if got := hasCreate(tc.access.Principal); got != tc.want {
-			t.Errorf("%s: CREATE on the database = %t, want %t\n\nplan:\n%s",
-				tc.access.Principal, got, tc.want, p.Describe())
+	}
+	if err := prov.Exec(ctx, `CREATE ROLE `+foreign+` LOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`SET ROLE ` + terraform,
+		fmt.Sprintf(`GRANT CREATE ON DATABASE %s TO %s`, db, foreign),
+		`RESET ROLE`,
+	} {
+		if err := su.Exec(ctx, stmt); err != nil {
+			_ = su.Exec(ctx, `RESET ROLE`)
+			t.Fatalf("%s: %v", stmt, err)
 		}
-		again, err := e.BuildPlan(ctx, tc.access)
-		if err != nil {
-			t.Fatalf("%s: second BuildPlan: %v", tc.access.Principal, err)
+	}
+	a = engine.Access{Database: su.c.Config().Database, Principal: foreign}
+	w := strings.Join(apply(a), "\n")
+	if !strings.Contains(w, `by "`+terraform+`"`) {
+		t.Errorf("no warning naming grantor %s; warnings: %q", terraform, w)
+	}
+	if !hasCreate(foreign) {
+		t.Fatalf("%s lost CREATE: the grantor case did not reproduce, so the warning above proves nothing", foreign)
+	}
+	if left := pending(a); !strings.Contains(left, "REVOKE CREATE ON DATABASE") {
+		t.Errorf("the surviving grant is not pending; plan:\n%s", left)
+	}
+}
+
+// The database owner's own CREATE is an explicit ACL entry; a DatabaseAccess
+// for the owner must not revoke it (#76).
+func TestDatabaseOwnerKeepsItsCreateOnTheServer(t *testing.T) {
+	ctx := context.Background()
+	admin := connect(t)
+	const role, dbName = "itest_dbc_dbowner", "itest_dbc_ownerdb"
+	cleanup := func() {
+		_ = admin.Exec(context.Background(), `DROP DATABASE IF EXISTS `+dbName+` WITH (FORCE)`)
+		dropRole(t, admin, role)
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	for _, stmt := range []string{
+		`CREATE ROLE ` + role + ` LOGIN`,
+		`CREATE DATABASE ` + dbName + ` OWNER ` + role,
+		// Any change materializes the ACL, owner entry included.
+		`REVOKE TEMPORARY ON DATABASE ` + dbName + ` FROM PUBLIC`,
+	} {
+		if err := admin.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
 		}
-		if again.Len() != 0 {
-			t.Errorf("%s: second plan has %d statement(s), want 0:\n%s",
-				tc.access.Principal, again.Len(), again.Describe())
-		}
+	}
+	c := connectTo(t, dbName)
+	if privs, err := c.DatabasePrivileges(ctx, dbName, role); err != nil || !hasAll(privs, []string{PrivCreate}) {
+		t.Fatalf("the owner's CREATE is not an explicit entry (%v, %v); the test would prove nothing", privs, err)
+	}
+	p, err := New(c, c, nil).BuildPlan(ctx, engine.Access{Database: dbName, Principal: role})
+	if err != nil {
+		t.Fatalf("BuildPlan: %v", err)
+	}
+	if strings.Contains(p.Describe(), "REVOKE") {
+		t.Errorf("plan revokes from the database owner:\n%s", p.Describe())
 	}
 }

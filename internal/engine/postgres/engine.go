@@ -6,6 +6,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/blairham/k8s-controller-kit/plan"
 
@@ -135,11 +136,15 @@ func (e *Engine) BuildPlan(ctx context.Context, a engine.Access) (*plan.Plan, er
 	// Database-wide CREATE lets a role stage schemas, and objects that shadow
 	// names via search_path, in a database other services share (#72).
 	if !a.CreateSchema && hasAll(dbPrivs, []string{PrivCreate}) {
-		p.Add(&Statement{
-			SQL:  fmt.Sprintf("REVOKE CREATE ON DATABASE %s FROM %s", QuoteIdent(a.Database), role),
-			Why:  "createSchema is not set: CREATE on the database lets the role create schemas others share",
-			exec: e.exec,
-		})
+		owner, err := e.inspect.DatabaseOwner(ctx, a.Database)
+		if err != nil {
+			return nil, fmt.Errorf("reading the owner of database %q: %w", a.Database, err)
+		}
+		// The owner's own CREATE is in the ACL too; revoking it would stop the
+		// owner creating schemas in its own database (#76).
+		if owner != a.Principal {
+			p.Add(e.revokeDatabaseCreate(a.Database, a.Principal))
+		}
 	}
 
 	// Namespaces are planned first because the admin needs membership in the
@@ -400,6 +405,39 @@ func (e *Engine) BuildRevokePlan(ctx context.Context, a engine.Access) (*plan.Pl
 	})
 
 	return p, nil
+}
+
+// revokeDatabaseCreate is best-effort so a REVOKE that fails, or takes no
+// effect, does not stop the schema grants after it (#78). PostgreSQL accepts a
+// REVOKE of another grantor's grant without a word and removes nothing, so the
+// statement checks its own effect (#74).
+func (e *Engine) revokeDatabaseCreate(database, principal string) *Statement {
+	role, db := QuoteIdent(principal), QuoteIdent(database)
+	return &Statement{
+		SQL:        fmt.Sprintf("REVOKE CREATE ON DATABASE %s FROM %s", db, role),
+		Why:        "createSchema is not set: CREATE on the database lets the role create schemas in a database other services share",
+		BestEffort: true,
+		exec:       e.exec,
+		verify: func(ctx context.Context) error {
+			left, err := e.inspect.DatabasePrivilegeGrantors(ctx, database, principal, PrivCreate)
+			if err != nil {
+				return fmt.Errorf("checking the REVOKE took effect: %w", err)
+			}
+			if len(left) == 0 {
+				return nil
+			}
+			quoted := make([]string, len(left))
+			for i, g := range left {
+				quoted[i] = QuoteIdent(g)
+			}
+			return fmt.Errorf(
+				"CREATE on database %q is still granted to %q by %s: a REVOKE removes only its issuer's own grant, "+
+					"and not even a superuser can revoke for another grantor. Run as each grantor: "+
+					"SET ROLE <grantor>; REVOKE CREATE ON DATABASE %s FROM %s",
+				database, principal, strings.Join(quoted, ", "), db, role,
+			)
+		},
+	}
 }
 
 func dbGrantWhy(createSchema bool) string {

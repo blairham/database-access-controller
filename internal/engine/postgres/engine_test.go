@@ -27,6 +27,8 @@ type fakeInspector struct {
 	schemaPrivs map[string][]string // "schema/grantee"
 	tablesOK    map[string]bool     // "schema/grantee/kinds" -> no relation lacks a privilege
 	defaults    map[string][]string // "owner/schema/objtype/grantee"
+	dbGrantors  map[string][]string // "database/grantee/privilege"
+	dbOwner     map[string]string   // database -> owner
 
 	// access is the admin's standing per role. A role absent from the map
 	// reads as full access -- what a superuser sees, and what every test
@@ -47,6 +49,17 @@ func (f fakeInspector) RoleIsMemberOf(_ context.Context, member, group string) (
 
 func (f fakeInspector) DatabasePrivileges(_ context.Context, database, grantee string) ([]string, error) {
 	return f.dbPrivs[database+"/"+grantee], nil
+}
+
+func (f fakeInspector) DatabasePrivilegeGrantors(
+	_ context.Context,
+	database, grantee, privilege string,
+) ([]string, error) {
+	return f.dbGrantors[database+"/"+grantee+"/"+privilege], nil
+}
+
+func (f fakeInspector) DatabaseOwner(_ context.Context, database string) (string, error) {
+	return f.dbOwner[database], nil
 }
 
 func (f fakeInspector) SchemaPrivileges(_ context.Context, schema, grantee string) ([]string, error) {
@@ -768,5 +781,104 @@ func TestDatabaseCreateFollowsCreateSchema(t *testing.T) {
 				mustNotContain(t, got, a)
 			}
 		})
+	}
+}
+
+// recordingExec runs nothing; it records each statement and fails the ones
+// whose text contains a key of fail.
+type recordingExec struct {
+	ran  *[]string
+	fail map[string]error
+}
+
+func (r recordingExec) Exec(_ context.Context, sql string, _ ...any) error {
+	*r.ran = append(*r.ran, sql)
+	for sub, err := range r.fail {
+		if strings.Contains(sql, sub) {
+			return err
+		}
+	}
+	return nil
+}
+
+// The database owner's own CREATE sits in the ACL like any grant; revoking it
+// would stop the owner creating schemas in its own database (#76).
+func TestDatabaseOwnerKeepsItsCreate(t *testing.T) {
+	e := New(nil, fakeInspector{
+		roles:   map[string]bool{"app_role": true},
+		dbPrivs: map[string][]string{"appdb/app_role": {"CONNECT", "CREATE", "TEMPORARY"}},
+		dbOwner: map[string]string{"appdb": "app_role"},
+	}, nil)
+	got := planText(t, e, engine.Access{Database: "appdb", Principal: "app_role"})
+	mustNotContain(t, got, "REVOKE")
+}
+
+// A REVOKE of another grantor's grant is accepted and removes nothing; the
+// statement must say so, as a warning, instead of reporting success (#74).
+func TestRevokeDatabaseCreateReportsAGrantThatSurvives(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		grantors []string
+		want     []string
+	}{
+		{"revoked", nil, nil},
+		{"another grantor's grant survives", []string{"tf_admin"}, []string{
+			`CREATE on database "appdb" is still granted to "app_role" by "tf_admin"`,
+			`SET ROLE <grantor>; REVOKE CREATE ON DATABASE "appdb" FROM "app_role"`,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ran []string
+			e := New(recordingExec{ran: &ran}, fakeInspector{
+				roles:      map[string]bool{"app_role": true},
+				dbPrivs:    map[string][]string{"appdb/app_role": {"CONNECT", "CREATE"}},
+				dbGrantors: map[string][]string{"appdb/app_role/CREATE": tc.grantors},
+			}, nil)
+			p, err := e.BuildPlan(context.Background(), engine.Access{Database: "appdb", Principal: "app_role"})
+			if err != nil {
+				t.Fatalf("BuildPlan: %v", err)
+			}
+			res, err := p.Apply(context.Background())
+			if err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			warnings := strings.Join(res.Warnings, "\n")
+			if len(tc.want) == 0 && warnings != "" {
+				t.Errorf("unexpected warnings: %s", warnings)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(warnings, w) {
+					t.Errorf("warnings %q do not contain %q", warnings, w)
+				}
+			}
+		})
+	}
+}
+
+// A REVOKE that fails must not stop the resource's own grants (#78).
+func TestAFailedRevokeDatabaseCreateDoesNotBlockSchemaGrants(t *testing.T) {
+	var ran []string
+	e := New(recordingExec{ran: &ran, fail: map[string]error{
+		"REVOKE CREATE ON DATABASE": errors.New("dependent privileges exist"),
+	}}, fakeInspector{
+		roles:   map[string]bool{"app_role": true},
+		dbPrivs: map[string][]string{"appdb/app_role": {"CONNECT", "CREATE"}},
+	}, nil)
+	p, err := e.BuildPlan(context.Background(), engine.Access{
+		Database: "appdb", Principal: "app_role",
+		Namespaces: []engine.Namespace{{Name: "app", Privileges: []string{"SELECT"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildPlan: %v", err)
+	}
+	res, err := p.Apply(context.Background())
+	if err != nil {
+		t.Fatalf("Apply stopped on the REVOKE: %v", err)
+	}
+	if !strings.Contains(strings.Join(res.Warnings, "\n"), "dependent privileges exist") {
+		t.Errorf("the REVOKE failure is not a warning: %v", res.Warnings)
+	}
+	if !strings.Contains(strings.Join(ran, "\n"), `GRANT SELECT ON ALL TABLES IN SCHEMA "app"`) {
+		t.Errorf("schema grants did not run after the failed REVOKE; ran:\n%s", strings.Join(ran, "\n"))
 	}
 }
