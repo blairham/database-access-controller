@@ -141,9 +141,10 @@ func Access(spec dbv1alpha1.DatabaseAccessSpec) engine.Access {
 		db = "appdb"
 	}
 	a := engine.Access{
-		Database:  db,
-		Principal: spec.Role,
-		IAMAuth:   spec.GrantRdsIam,
+		Database:     db,
+		Principal:    spec.Role,
+		IAMAuth:      spec.GrantRdsIam,
+		CreateSchema: spec.CreateSchema,
 	}
 	for _, g := range spec.Grants {
 		a.Namespaces = append(a.Namespaces, engine.Namespace{

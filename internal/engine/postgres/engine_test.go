@@ -128,7 +128,8 @@ func TestBuildPlanRoleAndDatabase(t *testing.T) {
 
 	mustContain(t, got, `CREATE ROLE "ingest_app" WITH LOGIN;`)
 	mustContain(t, got, `GRANT rds_iam TO "ingest_app";`)
-	mustContain(t, got, `GRANT CONNECT, CREATE ON DATABASE "appdb" TO "ingest_app";`)
+	mustContain(t, got, `GRANT CONNECT ON DATABASE "appdb" TO "ingest_app";`)
+	mustNotContain(t, got, "CREATE ON DATABASE")
 }
 
 func TestBuildPlanOmitsIAMGrantWhenNotRequested(t *testing.T) {
@@ -460,7 +461,7 @@ func TestCreateRoleIsOmittedWhenTheRoleExists(t *testing.T) {
 	got := planText(t, e, engine.Access{Database: "appdb", Principal: "app_role"})
 
 	mustNotContain(t, got, "CREATE ROLE")
-	mustContain(t, got, `GRANT CONNECT, CREATE ON DATABASE "appdb" TO "app_role";`)
+	mustContain(t, got, `GRANT CONNECT ON DATABASE "appdb" TO "app_role";`)
 }
 
 func TestCreateRoleIsEmittedWhenTheRoleIsAbsent(t *testing.T) {
@@ -548,9 +549,10 @@ func convergedInspector() fakeInspector {
 }
 
 var diffAccess = engine.Access{
-	Database:  "appdb",
-	Principal: "app_role",
-	IAMAuth:   true,
+	Database:     "appdb",
+	Principal:    "app_role",
+	IAMAuth:      true,
+	CreateSchema: true,
 	Namespaces: []engine.Namespace{{
 		Name:       "app",
 		Privileges: []string{"USAGE", "CREATE", "SELECT", "INSERT", "UPDATE", "DELETE"},
@@ -708,4 +710,63 @@ func TestReadOnlyAccessNeedsNoMembership(t *testing.T) {
 		Namespaces: []engine.Namespace{{Name: "app", Privileges: []string{"SELECT"}}},
 	})
 	mustNotContain(t, got, "TO CURRENT_USER")
+}
+
+// Database-wide CREATE is granted only on request and revoked otherwise (#72):
+// ownerOf alone does not need it, since the controller creates that schema.
+func TestDatabaseCreateFollowsCreateSchema(t *testing.T) {
+	dml := []engine.Namespace{{Name: "app", Privileges: []string{"SELECT", "INSERT"}}}
+	owned := []engine.Namespace{{Name: "app", Privileges: []string{"SELECT"}, Owner: true}}
+	for _, tc := range []struct {
+		name         string
+		have         []string
+		namespaces   []engine.Namespace
+		want         []string
+		absent       []string
+		createSchema bool
+	}{
+		{
+			name: "DML-only holding CREATE loses it", have: []string{"CONNECT", "CREATE"}, namespaces: dml,
+			want:   []string{`REVOKE CREATE ON DATABASE "appdb" FROM "app_role";`},
+			absent: []string{"GRANT CONNECT"},
+		},
+		{
+			name: "ownerOf without createSchema loses it", have: []string{"CONNECT", "CREATE"}, namespaces: owned,
+			want: []string{`REVOKE CREATE ON DATABASE "appdb" FROM "app_role";`},
+		},
+		{
+			name: "DML-only greenfield gets CONNECT only", namespaces: dml,
+			want:   []string{`GRANT CONNECT ON DATABASE "appdb" TO "app_role";`},
+			absent: []string{"CREATE ON DATABASE"},
+		},
+		{
+			name: "createSchema greenfield gets both", createSchema: true, namespaces: dml,
+			want:   []string{`GRANT CONNECT, CREATE ON DATABASE "appdb" TO "app_role";`},
+			absent: []string{"REVOKE"},
+		},
+		{
+			name: "createSchema holding both is left alone", have: []string{"CONNECT", "CREATE"}, createSchema: true,
+			absent: []string{"ON DATABASE"},
+		},
+		{
+			name: "DML-only holding CONNECT is left alone", have: []string{"CONNECT", "TEMPORARY"}, namespaces: dml,
+			absent: []string{"ON DATABASE"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := New(nil, fakeInspector{
+				roles:   map[string]bool{"app_role": true},
+				dbPrivs: map[string][]string{"appdb/app_role": tc.have},
+			}, nil)
+			got := planText(t, e, engine.Access{
+				Database: "appdb", Principal: "app_role", CreateSchema: tc.createSchema, Namespaces: tc.namespaces,
+			})
+			for _, w := range tc.want {
+				mustContain(t, got, w)
+			}
+			for _, a := range tc.absent {
+				mustNotContain(t, got, a)
+			}
+		})
+	}
 }

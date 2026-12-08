@@ -82,8 +82,15 @@ this one.
 AUTHORIZATION` checks `SET ROLE` before existence, so it fails with nothing to
 do on a role the admin cannot assume.
 
-**`GRANT CONNECT, CREATE ON DATABASE`.** `CREATE` is checked before existence,
-so even a service migrator's no-op `CREATE SCHEMA IF NOT EXISTS` needs it.
+**`CREATE ON DATABASE` only on request.** Every role gets `CONNECT`. `CREATE`
+lets a role create schemas, and through them objects that shadow names via
+`search_path`, in a database other services share, so it is granted only with
+`createSchema` and revoked otherwise (#72). `ownerOf` does not imply it: the
+controller creates an owned schema itself, as the admin. A migrator needs it
+only if it runs `CREATE SCHEMA`; `IF NOT EXISTS` does not help, because the
+privilege is checked before existence. Until #72 every role was granted it,
+so the first reconcile after upgrading plans `REVOKE CREATE` for each role
+without `createSchema`.
 
 **`ownerOf` grants the admin membership in the role first.** `CREATE SCHEMA ...
 AUTHORIZATION` and `ALTER ... OWNER TO` need `SET` on the role, and granting on

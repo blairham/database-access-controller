@@ -66,6 +66,13 @@ TRUE`). A role someone else created needs a one-time
 `GRANT <role> TO <admin> WITH ADMIN TRUE, INHERIT TRUE, SET TRUE` from an
 administrator; until then planning fails and says so.
 
+Every role gets `CONNECT` on the database. `CREATE` on the database, which
+lets a role create schemas, is granted only with `spec.createSchema: true`,
+and revoked from a role that holds it without that. An `ownerOf` schema does
+not need it, because the controller creates that schema itself; set it only
+for a migrator that runs `CREATE SCHEMA`, including a no-op `CREATE SCHEMA IF
+NOT EXISTS`.
+
 ## Authentication
 
 The admin connection uses an RDS IAM token by default, minted in-process from

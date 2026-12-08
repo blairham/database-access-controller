@@ -173,6 +173,14 @@ type DatabaseAccessSpec struct {
 	// +optional
 	GrantRdsIam bool `json:"grantRdsIam,omitempty"`
 
+	// CreateSchema grants CREATE on the database, so the role can create
+	// schemas in it. Only a migrator that runs CREATE SCHEMA, including a no-op
+	// CREATE SCHEMA IF NOT EXISTS, needs it: an ownerOf schema is created by
+	// the controller. Left false, the controller revokes CREATE from the role.
+	// +kubebuilder:default=false
+	// +optional
+	CreateSchema bool `json:"createSchema,omitempty"`
+
 	// Grants are the per-schema privileges.
 	// +optional
 	Grants []SchemaGrant `json:"grants,omitempty"`

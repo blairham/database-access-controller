@@ -117,16 +117,27 @@ func (e *Engine) BuildPlan(ctx context.Context, a engine.Access) (*plan.Plan, er
 		}
 	}
 
-	// CREATE is needed even for a no-op CREATE SCHEMA IF NOT EXISTS: the
-	// privilege is checked before existence.
 	dbPrivs, err := e.inspect.DatabasePrivileges(ctx, a.Database, a.Principal)
 	if err != nil {
 		return nil, fmt.Errorf("reading privileges of %q on database %q: %w", a.Principal, a.Database, err)
 	}
-	if !hasAll(dbPrivs, []string{PrivConnect, PrivCreate}) {
+	dbWant := []string{PrivConnect}
+	if a.CreateSchema {
+		dbWant = append(dbWant, PrivCreate)
+	}
+	if !hasAll(dbPrivs, dbWant) {
 		p.Add(&Statement{
-			SQL:  fmt.Sprintf("GRANT CONNECT, CREATE ON DATABASE %s TO %s", QuoteIdent(a.Database), role),
-			Why:  "CONNECT opens a session; CREATE is required even by a no-op CREATE SCHEMA IF NOT EXISTS",
+			SQL:  fmt.Sprintf("GRANT %s ON DATABASE %s TO %s", Join(dbWant), QuoteIdent(a.Database), role),
+			Why:  dbGrantWhy(a.CreateSchema),
+			exec: e.exec,
+		})
+	}
+	// Database-wide CREATE lets a role stage schemas, and objects that shadow
+	// names via search_path, in a database other services share (#72).
+	if !a.CreateSchema && hasAll(dbPrivs, []string{PrivCreate}) {
+		p.Add(&Statement{
+			SQL:  fmt.Sprintf("REVOKE CREATE ON DATABASE %s FROM %s", QuoteIdent(a.Database), role),
+			Why:  "createSchema is not set: CREATE on the database lets the role create schemas others share",
 			exec: e.exec,
 		})
 	}
@@ -389,6 +400,13 @@ func (e *Engine) BuildRevokePlan(ctx context.Context, a engine.Access) (*plan.Pl
 	})
 
 	return p, nil
+}
+
+func dbGrantWhy(createSchema bool) string {
+	if createSchema {
+		return "CONNECT opens a session; createSchema asks for CREATE, which even a no-op CREATE SCHEMA IF NOT EXISTS checks"
+	}
+	return "CONNECT opens a session"
 }
 
 // hasAll reports whether every privilege in want appears in have.
