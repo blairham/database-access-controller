@@ -1,0 +1,35 @@
+// https://docs.renovatebot.com/configuration-options/
+//
+// Rendered from blairham/.github baseline/renovate.json5.tmpl by `make sync`.
+// Everything every repository shares (schedule, the CodeQL and reusable-
+// workflow groups, the Go toolchain rules) is in the preset this extends, so
+// a change there reaches every repository without a re-sync. Rendered here is
+// only what differs: gomod groups derived from go.mod's direct requires, and
+// docker ignores from overrides/database-access-controller.yml.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["github>blairham/.github//renovate/default.json5"],
+  packageRules: [
+    // aws-sdk-go-v2 releases its modules together; one PR, not six.
+    {
+      matchManagers: ["gomod"],
+      matchPackageNames: ["/^github\\.com/aws/aws-sdk-go-v2.*$/"],
+      groupName: "aws-sdk",
+    },
+    // client-go, api and apimachinery move in lockstep with each other and
+    // with controller-runtime; split, they fail to build.
+    {
+      matchManagers: ["gomod"],
+      matchPackageNames: ["/^k8s\\.io/.*$/", "/^sigs\\.k8s\\.io/.*$/"],
+      groupName: "kubernetes",
+    },
+    // Stay on the PostgreSQL major CI's integration suite uses; a major bump
+    // needs tested migration support first.
+    {
+      matchDatasources: ["docker"],
+      matchPackageNames: ["/(^|/)postgres$/"],
+      matchUpdateTypes: ["major"],
+      enabled: false,
+    },
+  ],
+}
