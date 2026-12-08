@@ -926,7 +926,6 @@ func TestOneRoleAcrossDatabasesRevokesIndependently(t *testing.T) {
 func TestDatabaseCreateFollowsCreateSchemaOnTheServer(t *testing.T) {
 	ctx := context.Background()
 	c := connect(t)
-	seed(t, c, "itest_dbcreate", "itest_dbcreate_app")
 	const dmlRole, ownerRole, ownedSchema = "itest_dbcreate_dml", "itest_dbcreate_owner", "itest_dbcreate_owned"
 	db := c.c.Config().Database
 	cleanup := func() {
@@ -938,6 +937,7 @@ func TestDatabaseCreateFollowsCreateSchemaOnTheServer(t *testing.T) {
 	}
 	cleanup()
 	t.Cleanup(cleanup)
+	seed(t, c, "itest_dbcreate", "itest_dbcreate_app")
 
 	for _, stmt := range []string{
 		`CREATE ROLE ` + dmlRole + ` WITH LOGIN`,
