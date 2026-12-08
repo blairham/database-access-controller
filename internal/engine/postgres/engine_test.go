@@ -6,8 +6,11 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/blairham/k8s-controller-kit/plan"
 
 	"github.com/blairham/database-access-controller/internal/engine"
 )
@@ -29,6 +32,10 @@ type fakeInspector struct {
 	defaults    map[string][]string // "owner/schema/objtype/grantee"
 	dbGrantors  map[string][]string // "database/grantee/privilege"
 	dbOwner     map[string]string   // database -> owner
+
+	// log, when set, records each grantor read, so a test can order it
+	// against the statements a recordingExec writes to the same slice.
+	log *[]string
 
 	// access is the admin's standing per role. A role absent from the map
 	// reads as full access -- what a superuser sees, and what every test
@@ -55,6 +62,9 @@ func (f fakeInspector) DatabasePrivilegeGrantors(
 	_ context.Context,
 	database, grantee, privilege string,
 ) ([]string, error) {
+	if f.log != nil {
+		*f.log = append(*f.log, "grantors "+privilege)
+	}
 	return f.dbGrantors[database+"/"+grantee+"/"+privilege], nil
 }
 
@@ -833,14 +843,21 @@ func TestRevokeDatabaseCreateReportsAGrantThatSurvives(t *testing.T) {
 				roles:      map[string]bool{"app_role": true},
 				dbPrivs:    map[string][]string{"appdb/app_role": {"CONNECT", "CREATE"}},
 				dbGrantors: map[string][]string{"appdb/app_role/CREATE": tc.grantors},
+				log:        &ran,
 			}, nil)
 			p, err := e.BuildPlan(context.Background(), engine.Access{Database: "appdb", Principal: "app_role"})
 			if err != nil {
 				t.Fatalf("BuildPlan: %v", err)
 			}
+			ran = nil // drop the reads made while planning
 			res, err := p.Apply(context.Background())
 			if err != nil {
 				t.Fatalf("Apply: %v", err)
+			}
+			// The REVOKE ran, and the verify read the grantors after it.
+			revoke := slices.Index(ran, `REVOKE CREATE ON DATABASE "appdb" FROM "app_role"`)
+			if revoke < 0 || !slices.Contains(ran[revoke+1:], "grantors CREATE") {
+				t.Errorf("ran %q, want the REVOKE followed by its verify", ran)
 			}
 			warnings := strings.Join(res.Warnings, "\n")
 			if len(tc.want) == 0 && warnings != "" {
@@ -849,6 +866,70 @@ func TestRevokeDatabaseCreateReportsAGrantThatSurvives(t *testing.T) {
 			for _, w := range tc.want {
 				if !strings.Contains(warnings, w) {
 					t.Errorf("warnings %q do not contain %q", warnings, w)
+				}
+			}
+		})
+	}
+}
+
+// Plan output and Observe status show a REVOKE that will not remove CREATE
+// granted by a role the controller does not act as, before it runs. The
+// controller's own grants and the owner's are revocable, since a superuser or
+// a member of the owner revokes as the owner (#86).
+func TestRevokeDatabaseCreatePlanNamesAnUnreachableGrantor(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		want     string // in Describe and Why; "" for no note
+		grantors []string
+	}{
+		{name: "granted by the owner", grantors: []string{"db_owner"}},
+		{name: "granted by the controller's role", grantors: []string{"admin"}},
+		{name: "granted by another role", grantors: []string{"tf"}, want: `"tf"`},
+		{name: "granted by the owner and another role", grantors: []string{"db_owner", "tf"}, want: `"tf"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ran []string
+			e := New(recordingExec{ran: &ran}, fakeInspector{
+				roles:      map[string]bool{"app_role": true},
+				dbPrivs:    map[string][]string{"appdb/app_role": {"CONNECT", "CREATE"}},
+				dbGrantors: map[string][]string{"appdb/app_role/CREATE": tc.grantors},
+				dbOwner:    map[string]string{"appdb": "db_owner"},
+			}, nil)
+			p, err := e.BuildPlan(context.Background(), engine.Access{Database: "appdb", Principal: "app_role"})
+			if err != nil {
+				t.Fatalf("BuildPlan: %v", err)
+			}
+			var revoke plan.Step
+			for _, s := range p.Steps() {
+				if strings.HasPrefix(s.Describe(), "REVOKE CREATE ON DATABASE") {
+					revoke = s
+				}
+			}
+			if revoke == nil {
+				t.Fatalf("no REVOKE CREATE planned:\n%s", p.Describe())
+			}
+			desc, why := revoke.Describe(), revoke.Rationale()
+			if tc.want == "" {
+				if strings.Contains(desc, "--") || strings.Contains(why, "survive") {
+					t.Errorf("unexpected note: Describe %q, Why %q", desc, why)
+				}
+			} else {
+				if !strings.Contains(desc, "-- will not remove the grant by "+tc.want) {
+					t.Errorf("Describe %q does not name %s", desc, tc.want)
+				}
+				if !strings.Contains(why, tc.want+" will survive it") {
+					t.Errorf("Why %q does not name %s", why, tc.want)
+				}
+				if strings.Contains(desc, `"db_owner"`) {
+					t.Errorf("Describe %q names the owner, whose grant the REVOKE does remove", desc)
+				}
+			}
+			if _, err := p.Apply(context.Background()); err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			for _, sql := range ran {
+				if strings.Contains(sql, "--") {
+					t.Errorf("the note reached the executed SQL: %q", sql)
 				}
 			}
 		})

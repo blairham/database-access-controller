@@ -143,7 +143,11 @@ func (e *Engine) BuildPlan(ctx context.Context, a engine.Access) (*plan.Plan, er
 		// The owner's own CREATE is in the ACL too; revoking it would stop the
 		// owner creating schemas in its own database (#76).
 		if owner != a.Principal {
-			p.Add(e.revokeDatabaseCreate(a.Database, a.Principal))
+			stuck, err := e.unrevokableGrantors(ctx, a.Database, a.Principal, owner)
+			if err != nil {
+				return nil, err
+			}
+			p.Add(e.revokeDatabaseCreate(a.Database, a.Principal, stuck))
 		}
 	}
 
@@ -411,11 +415,26 @@ func (e *Engine) BuildRevokePlan(ctx context.Context, a engine.Access) (*plan.Pl
 // effect, does not stop the schema grants after it (#78). PostgreSQL accepts a
 // REVOKE of another grantor's grant without a word and removes nothing, so the
 // statement checks its own effect (#74).
-func (e *Engine) revokeDatabaseCreate(database, principal string) *Statement {
+// stuck names the grantors planning found this REVOKE cannot reach, so plan
+// output and Observe status show it before it runs (#86).
+func (e *Engine) revokeDatabaseCreate(database, principal string, stuck []string) *Statement {
 	role, db := QuoteIdent(principal), QuoteIdent(database)
+	why := "createSchema is not set: CREATE on the database lets the role create schemas in a database other services share"
+	if len(stuck) > 0 {
+		why += fmt.Sprintf(
+			"; the grant made by %s will survive it: a REVOKE removes only its issuer's grant, "+
+				"so run it as that role (SET ROLE <grantor>)",
+			strings.Join(stuck, ", "),
+		)
+	}
+	var note string
+	if len(stuck) > 0 {
+		note = "will not remove the grant by " + strings.Join(stuck, ", ")
+	}
 	return &Statement{
 		SQL:        fmt.Sprintf("REVOKE CREATE ON DATABASE %s FROM %s", db, role),
-		Why:        "createSchema is not set: CREATE on the database lets the role create schemas in a database other services share",
+		Why:        why,
+		note:       note,
 		BestEffort: true,
 		exec:       e.exec,
 		verify: func(ctx context.Context) error {
@@ -438,6 +457,33 @@ func (e *Engine) revokeDatabaseCreate(database, principal string) *Statement {
 			)
 		},
 	}
+}
+
+// unrevokableGrantors returns, quoted, the grantors of principal's CREATE on
+// the database that a REVOKE from the controller will not remove. The REVOKE
+// is issued as the controller's own role, or as the database owner when the
+// controller acts for it (a superuser, or a member of the owner); a grant by
+// any other role survives. The apply-time verify stays the check: this only
+// makes the case visible before it runs.
+func (e *Engine) unrevokableGrantors(ctx context.Context, database, principal, owner string) ([]string, error) {
+	grantors, err := e.inspect.DatabasePrivilegeGrantors(ctx, database, principal, PrivCreate)
+	if err != nil {
+		return nil, fmt.Errorf("reading who granted CREATE on database %q to %q: %w", database, principal, err)
+	}
+	if len(grantors) == 0 {
+		return nil, nil
+	}
+	access, err := e.inspect.AdminAccessTo(ctx, principal)
+	if err != nil {
+		return nil, fmt.Errorf("reading the controller's role: %w", err)
+	}
+	var out []string
+	for _, g := range grantors {
+		if g != owner && g != access.Admin {
+			out = append(out, QuoteIdent(g))
+		}
+	}
+	return out, nil
 }
 
 func dbGrantWhy(createSchema bool) string {
