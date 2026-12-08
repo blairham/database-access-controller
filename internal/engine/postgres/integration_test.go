@@ -1092,3 +1092,132 @@ func TestDatabaseOwnerKeepsItsCreateOnTheServer(t *testing.T) {
 		t.Errorf("plan revokes from the database owner:\n%s", p.Describe())
 	}
 }
+
+// The production provisioner reaches the database through membership in the
+// role that owns it, so the grants it makes are recorded as the owner's and
+// its REVOKE acts as the owner. connectAsProvisioner's own grant option
+// stands in for that everywhere else; this runs the upgrade and the foreign
+// grantor case in the real shape (#89).
+func TestDatabaseCreateFollowsCreateSchemaAsAnOwnerMember(t *testing.T) {
+	ctx := context.Background()
+	su := connect(t)
+	const (
+		dbName, dbOwner, prov   = "itest_om_db", "itest_om_dbowner", "itest_om_provisioner"
+		svc, terraform, foreign = "itest_om_svc", "itest_om_tf", "itest_om_foreign"
+		password                = "itest"
+	)
+	cleanup := func() {
+		_ = su.Exec(context.Background(), `DROP DATABASE IF EXISTS `+dbName+` WITH (FORCE)`)
+		for _, r := range []string{svc, foreign, terraform, prov, dbOwner} {
+			dropRole(t, su, r)
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	for _, stmt := range []string{
+		`CREATE ROLE ` + dbOwner,
+		`CREATE DATABASE ` + dbName + ` OWNER ` + dbOwner,
+		fmt.Sprintf(`CREATE ROLE %s LOGIN CREATEROLE PASSWORD %s`, prov, quoteLiteral(password)),
+		fmt.Sprintf(`GRANT %s TO %s WITH INHERIT TRUE`, dbOwner, prov),
+	} {
+		if err := su.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	cfg := su.c.Config().Copy()
+	cfg.User, cfg.Password, cfg.Database = prov, password, dbName
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("connecting as %s: %v", prov, err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	pc := pgxConn{c}
+	e := New(pc, pc, nil)
+
+	plan := func(a engine.Access) string {
+		t.Helper()
+		p, err := e.BuildPlan(ctx, a)
+		if err != nil {
+			t.Fatalf("%s: BuildPlan: %v", a.Principal, err)
+		}
+		return p.Describe()
+	}
+	apply := func(a engine.Access) []string {
+		t.Helper()
+		p, err := e.BuildPlan(ctx, a)
+		if err != nil {
+			t.Fatalf("%s: BuildPlan: %v", a.Principal, err)
+		}
+		res, err := p.Apply(ctx)
+		if err != nil {
+			t.Fatalf("%s: applying: %v\n\nplan:\n%s", a.Principal, err, p.Describe())
+		}
+		return res.Warnings
+	}
+	hasCreate := func(role string) bool {
+		t.Helper()
+		var has bool
+		if err := su.c.QueryRow(ctx, `SELECT has_database_privilege($1, $2, 'CREATE')`, role, dbName).
+			Scan(&has); err != nil {
+			t.Fatalf("reading CREATE of %s: %v", role, err)
+		}
+		return has
+	}
+
+	// The upgrade: CREATE the controller granted is recorded as the owner's
+	// grant, and the controller's REVOKE removes it.
+	if err := pc.Exec(ctx, `CREATE ROLE `+svc+` LOGIN`); err != nil {
+		t.Fatal(err)
+	}
+	a := engine.Access{Database: dbName, Principal: svc, CreateSchema: true}
+	apply(a)
+	if g, err := pc.DatabasePrivilegeGrantors(
+		ctx,
+		dbName,
+		svc,
+		PrivCreate,
+	); err != nil ||
+		strings.Join(g, ",") != dbOwner {
+		t.Fatalf("CREATE on %s granted by %v (err %v), want %s: not the owner-member shape, so the rest proves nothing",
+			svc, g, err, dbOwner)
+	}
+	a.CreateSchema = false
+	if d := plan(a); !strings.Contains(d, "REVOKE CREATE ON DATABASE") || strings.Contains(d, "will not remove") {
+		t.Errorf("%s: want a plain REVOKE of the owner's grant, got:\n%s", svc, d)
+	}
+	if w := apply(a); len(w) > 0 {
+		t.Errorf("%s: warnings revoking CREATE: %v", svc, w)
+	}
+	if hasCreate(svc) {
+		t.Errorf("%s still holds CREATE with createSchema unset", svc)
+	}
+	if left := plan(a); left != "" {
+		t.Errorf("%s: plan does not converge after the revoke:\n%s", svc, left)
+	}
+
+	// A grant by a role that is neither the owner nor the provisioner
+	// survives; the plan says so before apply, and the apply warns.
+	for _, stmt := range []string{
+		`CREATE ROLE ` + terraform,
+		fmt.Sprintf(`GRANT CREATE ON DATABASE %s TO %s WITH GRANT OPTION`, dbName, terraform),
+		`CREATE ROLE ` + foreign + ` LOGIN`,
+		`SET ROLE ` + terraform,
+		fmt.Sprintf(`GRANT CREATE ON DATABASE %s TO %s`, dbName, foreign),
+		`RESET ROLE`,
+	} {
+		if err := su.Exec(ctx, stmt); err != nil {
+			_ = su.Exec(ctx, `RESET ROLE`)
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	a = engine.Access{Database: dbName, Principal: foreign}
+	if d := plan(a); !strings.Contains(d, `-- will not remove the grant by "`+terraform+`"`) {
+		t.Errorf("plan does not name grantor %s before apply:\n%s", terraform, d)
+	}
+	if w := strings.Join(apply(a), "\n"); !strings.Contains(w, `by "`+terraform+`"`) {
+		t.Errorf("no warning naming grantor %s; warnings: %q", terraform, w)
+	}
+	if !hasCreate(foreign) {
+		t.Fatalf("%s lost CREATE: the grantor case did not reproduce, so the checks above prove nothing", foreign)
+	}
+}

@@ -70,10 +70,11 @@ Every role gets `CONNECT` on the database. `CREATE` on the database is
 granted only with `spec.createSchema: true`, and a `CREATE` granted directly to
 a role without it is revoked. An `ownerOf` schema does not need it, because
 the controller creates that schema itself. Set it for a migrator that runs
-`CREATE SCHEMA` (even a no-op `IF NOT EXISTS`), `ALTER SCHEMA ... RENAME`, or
-`CREATE PUBLICATION`. A `CREATE` that another role granted cannot be revoked by
-the controller; the apply records a warning naming that grantor and the
-`REVOKE` to run as it.
+`CREATE SCHEMA` (even a no-op `IF NOT EXISTS`), `ALTER SCHEMA ... RENAME`,
+`ALTER SCHEMA ... OWNER TO` (the new owner needs it), or `CREATE PUBLICATION`.
+A `CREATE` that another role granted cannot be revoked by the controller;
+`dbctl plan` and `mode: Observe` name that grantor before the `REVOKE` runs, and
+the apply records a warning naming it and the `REVOKE` to run as it.
 
 ## Authentication
 

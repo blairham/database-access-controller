@@ -34,6 +34,11 @@ type Statement struct {
 	// mean the work was already done.
 	Ignore []string
 
+	// note follows the SQL in Describe as a comment. Observe status records
+	// only Describe, never Why, so a warning the operator must see before
+	// apply goes here (#86).
+	note string
+
 	exec Execer
 
 	// verify, when set, runs after the statement succeeds and reports a
@@ -41,11 +46,14 @@ type Statement struct {
 	verify func(context.Context) error
 }
 
-// Describe returns the SQL text.
+// Describe returns the SQL text, and the note as a trailing comment.
 func (s *Statement) Describe() string {
 	sql := strings.TrimSpace(s.SQL)
 	if !strings.HasSuffix(sql, ";") {
 		sql += ";"
+	}
+	if s.note != "" {
+		sql += " -- " + s.note
 	}
 	return sql
 }

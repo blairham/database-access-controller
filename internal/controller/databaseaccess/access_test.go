@@ -39,13 +39,51 @@ func TestAccessMapsEverySpecField(t *testing.T) {
 		t.Errorf("Access() = %+v\nwant       %+v", got, want)
 	}
 
-	// Every engine.Access field is exercised above, so a new one fails here
-	// until this test, and the mapping, set it.
-	v := reflect.ValueOf(want)
+	// Every engine.Access field is exercised above, down through the
+	// Namespaces elements, so a new one fails here until this test, and the
+	// mapping, set it.
+	for _, path := range zeroFields(reflect.ValueOf(want), "engine.Access") {
+		t.Errorf("%s is zero in want; set it so the mapping is tested", path)
+	}
+}
+
+// zeroFields returns the path of each struct field that is zero in v. A field
+// of a slice-of-struct counts as set when any element sets it, so one element
+// may carry Owner and another leave it false.
+func zeroFields(v reflect.Value, path string) []string {
+	var out []string
 	for i := range v.NumField() {
-		if v.Field(i).IsZero() {
-			t.Errorf("engine.Access.%s is zero in want; set it so the mapping is tested", v.Type().Field(i).Name)
+		f, name := v.Field(i), path+"."+v.Type().Field(i).Name
+		if f.IsZero() {
+			out = append(out, name)
+			continue
 		}
+		if f.Kind() != reflect.Slice || f.Type().Elem().Kind() != reflect.Struct {
+			continue
+		}
+		missing := map[string]int{}
+		for j := range f.Len() {
+			for _, p := range zeroFields(f.Index(j), name+"[]") {
+				missing[p]++
+			}
+		}
+		for p, n := range missing {
+			if n == f.Len() {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func TestZeroFieldsFindsAnUnsetNestedField(t *testing.T) {
+	a := engine.Access{
+		Database: "d", Principal: "p", IAMAuth: true, CreateSchema: true,
+		Namespaces: []engine.Namespace{{Name: "a", Privileges: []string{"SELECT"}}},
+	}
+	got := zeroFields(reflect.ValueOf(a), "engine.Access")
+	if len(got) != 1 || got[0] != "engine.Access.Namespaces[].Owner" {
+		t.Errorf("zeroFields = %q, want only engine.Access.Namespaces[].Owner", got)
 	}
 }
 

@@ -101,43 +101,101 @@ func TestOverlapsWarnsOnlyWhenARevokeWouldReachTheOther(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := overlaps(&tc.self, []dbv1alpha1.DatabaseAccess{tc.other})
 			if (len(got) > 0) != tc.want {
-				t.Fatalf("overlaps = %q, want a warning: %t", got, tc.want)
+				t.Fatalf("overlaps = %+v, want a warning: %t", got, tc.want)
 			}
-			if tc.want && !strings.Contains(got[0], "team/"+tc.other.Name) {
-				t.Errorf("warning %q does not name the other resource team/%s", got[0], tc.other.Name)
+			if tc.want && !strings.Contains(got[0].message, "team/"+tc.other.Name) {
+				t.Errorf("warning %+v does not name the other resource team/%s", got[0], tc.other.Name)
 			}
 		})
 	}
 }
 
 // Two resources that disagree on createSchema grant and revoke CREATE in turn,
-// with or without revokeOnDelete (#75).
+// with or without revokeOnDelete (#75), but only when both apply: an Observe
+// resource changes nothing (#85).
 func TestOverlapsWarnsWhenCreateSchemaDisagrees(t *testing.T) {
 	const ep = "db.example.com"
-	withCreate := func(name string, create bool) dbv1alpha1.DatabaseAccess {
+	withCreate := func(name string, create bool, mode dbv1alpha1.Mode) dbv1alpha1.DatabaseAccess {
 		da := overlapAccess(name, ep, "appdb", "svc", false)
 		da.Spec.CreateSchema = create
+		da.Spec.Mode = mode
 		return da
 	}
+	const (
+		enforce = dbv1alpha1.ModeEnforce
+		observe = dbv1alpha1.ModeObserve
+	)
 	for _, tc := range []struct {
-		name        string
-		self, other bool
-		want        bool
+		name                string
+		selfMode, otherMode dbv1alpha1.Mode
+		self, other         bool
+		want                bool
 	}{
-		{"self opts in, other does not", true, false, true},
-		{"other opts in, self does not", false, true, true},
-		{"both opt in", true, true, false},
-		{"neither opts in", false, false, false},
+		{"self opts in, other does not", enforce, enforce, true, false, true},
+		{"other opts in, self does not", enforce, enforce, false, true, true},
+		{"both opt in", enforce, enforce, true, true, false},
+		{"neither opts in", enforce, enforce, false, false, false},
+		{"mode left empty means Enforce", "", "", true, false, true},
+		{"other is in Observe mode", enforce, observe, true, false, false},
+		{"self is in Observe mode", observe, enforce, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			self := withCreate("s", tc.self)
-			got := overlaps(&self, []dbv1alpha1.DatabaseAccess{withCreate("o", tc.other)})
+			self := withCreate("s", tc.self, tc.selfMode)
+			got := overlaps(&self, []dbv1alpha1.DatabaseAccess{withCreate("o", tc.other, tc.otherMode)})
 			if (len(got) > 0) != tc.want {
-				t.Fatalf("overlaps = %q, want a warning: %t", got, tc.want)
+				t.Fatalf("overlaps = %+v, want a warning: %t", got, tc.want)
 			}
-			if tc.want && (!strings.Contains(got[0], "team/o") || !strings.Contains(got[0], "createSchema")) {
-				t.Errorf("warning %q does not name team/o and createSchema", got[0])
+			if tc.want && (!strings.Contains(got[0].message, "team/o") || got[0].action != actionCreateSchema) {
+				t.Errorf("warning %+v does not name team/o with action %s", got[0], actionCreateSchema)
 			}
 		})
+	}
+}
+
+// An Observe resource never revokes on delete, so its revokeOnDelete does not
+// threaten a peer; an Enforce peer's still threatens it.
+func TestOverlapsIgnoresRevokeOnDeleteInObserveMode(t *testing.T) {
+	const ep = "db.example.com"
+	observing := overlapAccess("s", ep, "appdb", "svc", true)
+	observing.Spec.Mode = dbv1alpha1.ModeObserve
+	if got := overlaps(
+		&observing,
+		[]dbv1alpha1.DatabaseAccess{overlapAccess("o", ep, "appdb", "svc", false)},
+	); len(
+		got,
+	) != 0 {
+		t.Errorf("Observe self with revokeOnDelete: overlaps = %+v, want none", got)
+	}
+	got := overlaps(&observing, []dbv1alpha1.DatabaseAccess{overlapAccess("o", ep, "appdb", "svc", true)})
+	if len(got) != 1 || !strings.Contains(got[0].message, "deleting team/o (revokeOnDelete)") {
+		t.Errorf("Enforce peer with revokeOnDelete: overlaps = %+v, want one warning naming team/o as the revoker", got)
+	}
+}
+
+// A peer that overlaps both ways yields one warning per kind, each with its
+// own action and the peer attached, so the events API keeps them as separate
+// series rather than folding the second into the first (#84).
+func TestOverlapsReportsEachKindSeparately(t *testing.T) {
+	const ep = "db.example.com"
+	self := overlapAccess("s", ep, "appdb", "svc", true)
+	self.Spec.CreateSchema = true
+	peer := overlapAccess("o", ep, "appdb", "svc", false)
+
+	got := overlaps(&self, []dbv1alpha1.DatabaseAccess{peer})
+	if len(got) != 2 {
+		t.Fatalf("overlaps = %+v, want two warnings", got)
+	}
+	actions := map[string]string{}
+	for _, ov := range got {
+		if ov.peer == nil || ov.peer.Name != "o" {
+			t.Errorf("warning %+v does not carry the peer team/o", ov)
+		}
+		actions[ov.action] = ov.message
+	}
+	if m := actions[actionRevokeOnDelete]; !strings.Contains(m, "revokeOnDelete") {
+		t.Errorf("%s warning = %q, want the revokeOnDelete text", actionRevokeOnDelete, m)
+	}
+	if m := actions[actionCreateSchema]; !strings.Contains(m, "createSchema=false") {
+		t.Errorf("%s warning = %q, want the createSchema text", actionCreateSchema, m)
 	}
 }

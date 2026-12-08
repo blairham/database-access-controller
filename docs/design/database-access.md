@@ -88,7 +88,8 @@ lets a role create schemas, and through them objects that shadow names via
 `createSchema` and revoked otherwise (#72). `ownerOf` does not imply it: the
 controller creates an owned schema itself, as the admin. A migrator needs it to
 run `CREATE SCHEMA` (`IF NOT EXISTS` does not help, because the privilege is
-checked before existence), `ALTER SCHEMA ... RENAME`, or `CREATE PUBLICATION`.
+checked before existence), `ALTER SCHEMA ... RENAME`, `ALTER SCHEMA ... OWNER
+TO` (the new owner must hold it, #77), or `CREATE PUBLICATION`.
 Until #72 every role was granted it, so the first reconcile after upgrading
 plans `REVOKE CREATE` for each role without `createSchema`. The revoke has
 three edges:
@@ -169,8 +170,14 @@ worse than a warning. The same role on different databases is unaffected.
 
 Two such resources that disagree on `createSchema` conflict on every reconcile,
 not only on delete: one grants `CREATE` on the database and the other revokes
-it, so neither converges. The same `OverlappingAccess` warning covers that case
-(#75).
+it. Each re-plans right after its own apply and reports `Converged=True` with
+nothing pending, so status never shows the flip-flop and the warning is the
+only signal. The same `OverlappingAccess` warning covers that case (#75), and
+only between Enforce resources: an Observe resource changes nothing, so it
+cannot undo a peer (#85). Each kind of overlap is its own event, with the peer
+as the related object, because the events API folds events that share type,
+reason, action, regarding and related into one series and keeps only the first
+note (#84).
 
 ## Testing
 
