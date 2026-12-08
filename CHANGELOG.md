@@ -14,6 +14,8 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-08
+
 ### Security
 
 - `CREATE` on the database is no longer granted to every role, which let a
@@ -139,7 +141,8 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
 
 First published image.
 
-[Unreleased]: https://github.com/blairham/database-access-controller/compare/v0.0.7...HEAD
+[Unreleased]: https://github.com/blairham/database-access-controller/compare/v0.0.8...HEAD
+[0.0.8]: https://github.com/blairham/database-access-controller/compare/v0.0.7...v0.0.8
 [0.0.7]: https://github.com/blairham/database-access-controller/compare/v0.0.6...v0.0.7
 [0.0.6]: https://github.com/blairham/database-access-controller/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/blairham/database-access-controller/compare/v0.0.4...v0.0.5
