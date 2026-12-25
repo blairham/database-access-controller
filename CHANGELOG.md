@@ -14,6 +14,13 @@ generated notes when this file was started. v0.0.1 to v0.0.6 were published as
 
 ## [Unreleased]
 
+### Security
+
+- Built with Go 1.27.5, which fixes GO-2026-7049, GO-2026-7051 and
+  GO-2026-7052 in the standard library's `net/http` and HTTP/2.
+- Built with golang.org/x/net v0.64.0, which fixes GO-2026-7051 in IDNA
+  processing.
+
 ## [0.0.8] - 2026-12-08
 
 ### Security
