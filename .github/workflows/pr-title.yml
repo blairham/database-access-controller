@@ -1,0 +1,45 @@
+name: PR title
+
+# The pull request title becomes the commit subject on main: a squash merge
+# uses it (the repository's squash title is set to PR_TITLE, so a one-commit
+# PR cannot slip its own subject in instead). So the title must be a
+# Conventional Commit (`feat(scope): …`, `fix: …`, `feat!: …`), and this
+# check, required by the main ruleset, fails one that is not. A release pull
+# request is titled `chore(release): vX.Y.Z`.
+#
+# Gate steps, never the job: a required check whose job is skipped never
+# reports and stays pending forever.
+on:
+  pull_request:
+    # `edited` re-runs the check when only the title changes.
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    name: PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: The title is a Conventional Commit
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          CONVENTIONAL: '^(feat|fix|perf|revert|docs|ci|build|refactor|test|chore|style)(\([[:alnum:]_./-]+\))?!?: [^[:space:]]'
+        run: |
+          set -euo pipefail
+          # Dependabot security updates title their PRs "Bump …"; Renovate
+          # already uses `build(deps): …`.
+          if [ "$AUTHOR" = "dependabot[bot]" ]; then
+            echo "::notice::dependabot pull request; title not checked"
+            exit 0
+          fi
+          if ! printf '%s' "$TITLE" | grep -Eq "$CONVENTIONAL"; then
+            echo "::error::the title must be a Conventional Commit: 'feat(scope): …' (minor), 'fix: …' (patch), 'feat!: …' (breaking), or docs/ci/build/refactor/test/chore/style for a change users cannot see. A release is 'chore(release): vX.Y.Z'."
+            exit 1
+          fi
